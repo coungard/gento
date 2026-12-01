@@ -186,7 +186,6 @@ jobs:
             rm -rf "$TEMP_DIR"
 
       - name: Health check
-        name: Health check
         run: |
           echo "Running health check ..."
           MAX_RETRIES=10
