@@ -41,6 +41,20 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
+      - name: Create cache directories
+        run: |
+          mkdir -p bootstrap/cache storage/framework/{sessions,views,cache}
+
+      - name: Create .env for CI
+        run: |
+          cp .env.example .env
+          echo 'CACHE_STORE=file' >> .env
+          echo 'SESSION_DRIVER=file' >> .env
+          echo 'QUEUE_CONNECTION=sync' >> .env
+
+      - name: Generate application key
+        run: php artisan key:generate --no-interaction
+
       - name: Install PHP dependencies
         run: composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
 
