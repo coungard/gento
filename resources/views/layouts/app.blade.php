@@ -30,6 +30,7 @@
 
         <div class="mx-auto flex max-w-7xl items-center gap-3 px-4 py-3">
             <a href="{{ route('home') }}" class="flex shrink-0 items-center gap-2">
+                <span class="text-2xl font-extrabold tracking-widest text-slate-900">ГЕНТО</span>
                 <span class="grid size-9 place-items-center rounded-lg bg-brand-600 text-white shadow-sm">
                     <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z" />
