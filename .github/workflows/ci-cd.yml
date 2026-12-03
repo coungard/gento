@@ -151,6 +151,7 @@ jobs:
             echo "Installing production dependencies ..."
             docker exec "$CONTAINER_NAME" sh -c '
               cd /var/www/html
+              docker-php-ext-install intl
               composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
             '
 
