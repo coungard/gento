@@ -52,11 +52,11 @@ jobs:
           echo 'SESSION_DRIVER=file' >> .env
           echo 'QUEUE_CONNECTION=sync' >> .env
 
-      - name: Generate application key
-        run: php artisan key:generate --no-interaction
-
       - name: Install PHP dependencies
         run: composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+
+      - name: Generate application key
+        run: php artisan key:generate --no-interaction
 
       - name: Install JS dependencies & build
         run: |
