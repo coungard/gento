@@ -9,6 +9,7 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Contracts\View\View as ViewContract;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
 
@@ -27,6 +28,10 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        if ($this->app->isProduction() && parse_url(config('app.url'), PHP_URL_SCHEME) === 'https') {
+            URL::forceHttps();
+        }
+
         RateLimiter::for('quote', fn (Request $request) => Limit::perMinute(6)->by($request->ip()));
         RateLimiter::for('lead', fn (Request $request) => Limit::perMinute(6)->by($request->ip()));
 

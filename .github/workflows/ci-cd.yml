@@ -81,6 +81,7 @@ jobs:
           mkdir -p storage/framework/{cache,sessions,views} bootstrap/cache
           composer install --no-dev --optimize-autoloader --prefer-dist
           rm -f bootstrap/cache/*.php
+          chmod 755 "$release_dir"
           tar --exclude=./storage -czf "$RUNNER_TEMP/gento-release.tar.gz" .
 
       - name: Upload tested release
@@ -170,6 +171,7 @@ jobs:
           tar -tzf "$archive" >/dev/null
           run_app php artisan down --no-interaction
           docker exec -i -u 0 -w "$app_dir" "$container" tar --no-same-owner -xzf - < "$archive"
+          docker exec -u 0 -w "$app_dir" "$container" chmod 755 .
           docker exec -u 0 -w "$app_dir" "$container" chown -R "$app_user" bootstrap/cache
           run_app php artisan config:clear --no-interaction
           run_app php artisan migrate --force --no-interaction
@@ -180,24 +182,55 @@ jobs:
           docker restart "$container"
           REMOTE
 
-      - name: Health check
+      - name: Check storefront and built assets
         run: |
-          echo "Running health check ..."
-          MAX_RETRIES=10
-          RETRY_COUNT=0
-          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 https://generto.ru 2>/dev/null || echo "000")
-            if [ "$HTTP_CODE" = "200" ]; then
-              echo "Health check passed! HTTP $HTTP_CODE"
-              exit 0
-            fi
-            RETRY_COUNT=$((RETRY_COUNT + 1))
-            echo "Health check attempt $RETRY_COUNT failed: HTTP $HTTP_CODE — retrying in 10s ..."
-            sleep 10
-          done
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from time import sleep
+          from urllib.error import URLError
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import urlopen
 
-          echo "Health check failed after $MAX_RETRIES attempts!"
-          exit 1
+          storefront = "https://generto.ru/"
+          expected_types = {"css": "text/css", "js": "javascript"}
+
+          class BuildAssets(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.urls = {}
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  url = attrs.get("src" if tag == "script" else "href") if tag in {"script", "link"} else None
+                  if not url:
+                      return
+                  path = urlsplit(url).path
+                  extension = path.rsplit(".", 1)[-1]
+                  if path.startswith("/build/assets/") and extension in expected_types:
+                      self.urls.setdefault(extension, set()).add(urljoin(storefront, url))
+
+          for attempt in range(10):
+              try:
+                  with urlopen(storefront, timeout=10) as page:
+                      assets = BuildAssets()
+                      assets.feed(page.read().decode("utf-8"))
+                  break
+              except (URLError, TimeoutError):
+                  if attempt == 9:
+                      raise
+                  sleep(5)
+
+          for extension, content_type in expected_types.items():
+              if extension not in assets.urls:
+                  raise SystemExit(f"No built .{extension} resource found on {storefront}")
+              for url in sorted(assets.urls[extension]):
+                  if urlsplit(url).scheme != "https":
+                      raise SystemExit(f"Insecure asset URL: {url}")
+                  with urlopen(url, timeout=15) as asset:
+                      if asset.status != 200 or content_type not in asset.headers.get_content_type():
+                          raise SystemExit(f"Unexpected response for {url}: {asset.status} {asset.headers['Content-Type']}")
+                      print(f"HTTP {asset.status} {url}")
+          PY
 
       - name: Notify on failure
         if: failure()
