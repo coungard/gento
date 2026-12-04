@@ -53,7 +53,7 @@ jobs:
           echo 'QUEUE_CONNECTION=sync' >> .env
 
       - name: Install PHP dependencies
-        run: composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+        run: composer install --no-interaction --prefer-dist
 
       - name: Generate application key
         run: php artisan key:generate --no-interaction
