@@ -32,7 +32,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ env.PHP_VERSION }}
-          extensions: mbstring, pdo, pdo_sqlite, xml, curl, zip, bcmath
+          extensions: intl, mbstring, pdo, pdo_sqlite, xml, curl, zip, bcmath
           coverage: none
 
       - name: Setup Node.js
@@ -67,10 +67,7 @@ jobs:
         run: vendor/bin/pint --test --no-interaction
 
       - name: PHPUnit tests
-        run: php artisan test --compact --no-interaction
-
-      - name: Build Filament assets
-        run: php artisan filament:build
+        run: php artisan test --compact
 
   # ── Deploy ──────────────────────────────────────────────────────────
   deploy:
@@ -82,123 +79,69 @@ jobs:
       name: production
       url: https://generto.ru
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: prod
-          fetch-depth: 0
-
-      - name: Save current release SHA for rollback
-        id: current_release
-        run: |
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "ts=$(date +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
-          # Tag the current successful release
-          git tag -f "release-${{ steps.current_release.outputs.ts }}"
-          git push -f --tags origin "release-${{ steps.current_release.outputs.ts }}" 2>/dev/null || true
+      - name: Check SSH host fingerprint
+        env:
+          HOST_FINGERPRINT: ${{ secrets.VPS_HOST_FINGERPRINT }}
+        run: ': "${HOST_FINGERPRINT:?Missing VPS_HOST_FINGERPRINT}"'
 
       - name: Deploy via SSH
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
-          known_hosts: ${{ secrets.VPS_KNOWN_HOSTS }}
+          fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
+          envs: DEPLOY_SHA
           command_timeout: 30m
           script: |
-            set -e
-
-            PROJECT_DIR="/opt/univer"
+            set -eu
             CONTAINER_NAME="univer-gento-1"
-            VOLUME_NAME="univer_gento_app"
+            APP_DIR="/var/www/html"
 
-            echo "=== Pulling prod branch ==="
-            cd "$PROJECT_DIR"
-
-            # Stop the gento container temporarily
-            echo "Stopping $CONTAINER_NAME ..."
-            docker compose stop "$CONTAINER_NAME"
-
-            # Create/update the Docker volume with fresh code
-            echo "Updating Docker volume with fresh code ..."
-            TEMP_DIR=$(mktemp -d)
-            cd "$TEMP_DIR"
-            git clone --branch prod --depth 1 https://github.com/coungard/gento.git app
-            # Remove files that should never be deployed
-            rm -rf app/.git app/storage/app/public
-            rm -f app/bootstrap/cache/*.php
-            rm -f app/.env
-
-            # Copy into the volume
-            docker run --rm \
-              -v "$VOLUME_NAME":/volume \
-              -v "$TEMP_DIR/app":/source \
-              alpine:latest \
-              sh -c 'rm -rf /volume/* && cp -a /source/. /volume/'
-
-            # Set correct permissions for nginx/PHP-FPM
-            echo "Setting permissions ..."
-            docker exec "$CONTAINER_NAME" sh -c '
-              chown -R www-data:www-data /var/www/html/storage /var/www/html/bootstrap/cache
-              chmod -R 775 /var/www/html/storage /var/www/html/bootstrap/cache
-              chmod -R 755 /var/www/html/public/build
-              if [ -d /var/www/html/resources/views/vendor/filament ]; then
-                chmod -R 755 /var/www/html/resources/views/vendor/filament
-              fi
+            docker inspect --format='{{.State.Running}}' "$CONTAINER_NAME" | grep -qx true
+            docker exec -w "$APP_DIR" "$CONTAINER_NAME" sh -ec '
+              test -f artisan
+              php --ri intl >/dev/null
+              command -v composer npm tar >/dev/null
             '
+            TEMP_DIR=$(mktemp -d)
+            trap 'rm -rf "$TEMP_DIR"' EXIT
+            git -C "$TEMP_DIR" init --quiet
+            git -C "$TEMP_DIR" fetch --depth 1 https://github.com/coungard/gento.git "$DEPLOY_SHA"
+            git -C "$TEMP_DIR" archive -o "$TEMP_DIR/release.tar" FETCH_HEAD
 
+            docker exec -u www-data -w "$APP_DIR" "$CONTAINER_NAME" php artisan down --no-interaction
+            docker exec -i -w "$APP_DIR" "$CONTAINER_NAME" \
+              tar --exclude=.env --exclude=storage -xf - < "$TEMP_DIR/release.tar"
             # Install production dependencies only
             echo "Installing production dependencies ..."
             docker exec "$CONTAINER_NAME" sh -c '
+              set -e
               cd /var/www/html
-              docker-php-ext-install intl
+              php artisan config:clear --no-interaction
               composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
             '
 
             # Build frontend assets
             echo "Building frontend assets ..."
             docker exec "$CONTAINER_NAME" sh -c '
+              set -e
               cd /var/www/html
               npm ci --ignore-scripts
               npm run build
             '
 
-            # Build Filament assets
-            echo "Building Filament assets ..."
-            docker exec "$CONTAINER_NAME" php artisan filament:build --force
-
-            # Run migrations
-            echo "Running migrations ..."
-            docker exec "$CONTAINER_NAME" php artisan migrate --force
-
-            # Clear & rebuild caches
-            echo "Clearing & rebuilding caches ..."
-            docker exec "$CONTAINER_NAME" sh -c '
-              php artisan config:clear
-              php artisan cache:clear
-              php artisan route:clear
-              php artisan view:clear
-              php artisan config:cache
-              php artisan route:cache
+            docker exec -w "$APP_DIR" "$CONTAINER_NAME" chown -R www-data:www-data bootstrap/cache
+            docker exec -u www-data -w "$APP_DIR" "$CONTAINER_NAME" sh -ec '
+              php artisan migrate --force --no-interaction
+              php artisan config:cache --no-interaction
+              php artisan route:cache --no-interaction
+              php artisan view:clear --no-interaction
+              php artisan up --no-interaction
             '
-
-            # Restart the container
-            echo "Restarting $CONTAINER_NAME ..."
-            docker compose restart "$CONTAINER_NAME"
-
-            # Wait for container to be healthy
-            echo "Waiting for container to start ..."
-            for i in $(seq 1 30); do
-              if docker inspect --format='{{.State.Health.Status}}' "$CONTAINER_NAME" 2>/dev/null | grep -q healthy; then
-                echo "Container is healthy!"
-                break
-              fi
-              echo "  waiting... ($i/30)"
-              sleep 2
-            done
-
-            # Cleanup
-            rm -rf "$TEMP_DIR"
+            docker restart "$CONTAINER_NAME"
 
       - name: Health check
         run: |
@@ -217,21 +160,7 @@ jobs:
           done
 
           echo "Health check failed after $MAX_RETRIES attempts!"
-          echo "Initiating rollback ..."
-
-          # Rollback: find the previous release tag
-          PREV_TAG=$(git ls-remote --tags origin | grep -E 'refs/tags/release-[0-9]{14}$' | sort -r | awk -F'/' '{print $3}' | sed -n '2p')
-
-          if [ -n "$PREV_TAG" ]; then
-            echo "Rolling back to $PREV_TAG ..."
-            echo "Tag: $PREV_TAG" >> "$GITHUB_OUTPUT"
-            echo "Please manually rollback on VPS:"
-            echo "  docker exec univer-gento-1 sh -c 'cd /var/www/html && git checkout $PREV_TAG'"
-            exit 1
-          else
-            echo "No previous release tag found for automatic rollback."
-            exit 1
-          fi
+          exit 1
 
       - name: Notify on failure
         if: failure()

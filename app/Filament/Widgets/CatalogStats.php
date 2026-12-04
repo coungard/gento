@@ -3,6 +3,7 @@
 namespace App\Filament\Widgets;
 
 use App\Enums\LeadStatus;
+use App\Filament\Resources\QuoteRequests\QuoteRequestResource;
 use App\Models\Part;
 use App\Models\QuoteRequest;
 use Filament\Widgets\StatsOverviewWidget;
@@ -26,7 +27,7 @@ class CatalogStats extends StatsOverviewWidget
                 ->description('За неделю: '.$weekLeads)
                 ->icon('heroicon-o-inbox-arrow-down')
                 ->color($newLeads > 0 ? 'danger' : 'success')
-                ->url(fn (): string => \App\Filament\Resources\QuoteRequests\QuoteRequestResource::getUrl('index')),
+                ->url(fn (): string => QuoteRequestResource::getUrl('index')),
             Stat::make('Без остатка', (string) Part::query()->where('is_active', true)->where('stock', '<=', 0)->count())
                 ->description('Позиции под заказ')
                 ->icon('heroicon-o-exclamation-triangle')

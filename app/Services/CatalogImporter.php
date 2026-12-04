@@ -55,7 +55,7 @@ class CatalogImporter
             throw new RuntimeException("Файл импорта не найден: {$path}");
         }
 
-        $result = new ImportResult();
+        $result = new ImportResult;
         $handle = fopen($path, 'rb');
 
         if ($handle === false) {
@@ -149,7 +149,7 @@ class CatalogImporter
             $price = $this->parseMoney($row['price'] ?? null);
 
             if ($created) {
-                $part = new Part();
+                $part = new Part;
                 $part->source = PartSource::Import;
             }
 

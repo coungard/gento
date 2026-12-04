@@ -2,6 +2,7 @@
 
 namespace App\Filament\Resources\QuoteRequests;
 
+use App\Enums\LeadStatus;
 use App\Filament\Resources\QuoteRequests\Pages\CreateQuoteRequest;
 use App\Filament\Resources\QuoteRequests\Pages\EditQuoteRequest;
 use App\Filament\Resources\QuoteRequests\Pages\ListQuoteRequests;
@@ -43,7 +44,7 @@ class QuoteRequestResource extends Resource
     public static function getNavigationBadge(): ?string
     {
         $count = QuoteRequest::query()
-            ->where('status', \App\Enums\LeadStatus::New->value)
+            ->where('status', LeadStatus::New->value)
             ->count();
 
         return $count > 0 ? (string) $count : null;

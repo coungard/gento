@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\LeadStatus;
+use Database\Factories\QuoteRequestFactory;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -10,7 +11,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class QuoteRequest extends Model
 {
-    /** @use HasFactory<\Database\Factories\QuoteRequestFactory> */
+    /** @use HasFactory<QuoteRequestFactory> */
     use HasFactory;
 
     protected $fillable = [
