@@ -3,13 +3,15 @@ name: CI/CD — prod deploy
 on:
   push:
     branches: [prod]
+  pull_request:
+    branches: [prod]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: "deploy-production"
+  group: ${{ github.event_name == 'pull_request' && format('prod-pr-{0}', github.event.pull_request.number) || 'deploy-production' }}
   cancel-in-progress: false
 
 env:
@@ -70,6 +72,7 @@ jobs:
         run: php artisan test --compact
 
       - name: Package tested release
+        if: github.ref == 'refs/heads/prod'
         env:
           COMPOSER_NO_INTERACTION: 1
         run: |
@@ -85,6 +88,7 @@ jobs:
           tar --exclude=./storage -czf "$RUNNER_TEMP/gento-release.tar.gz" .
 
       - name: Upload tested release
+        if: github.ref == 'refs/heads/prod'
         uses: actions/upload-artifact@v4
         with:
           name: gento-release
