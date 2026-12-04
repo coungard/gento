@@ -69,6 +69,28 @@ jobs:
       - name: PHPUnit tests
         run: php artisan test --compact
 
+      - name: Package tested release
+        env:
+          COMPOSER_NO_INTERACTION: 1
+        run: |
+          release_dir=$(mktemp -d)
+          git archive HEAD app artisan bootstrap config database lang public resources routes composer.json composer.lock |
+            tar -x -C "$release_dir"
+          cp -a public/build "$release_dir/public/"
+          cd "$release_dir"
+          mkdir -p storage/framework/{cache,sessions,views} bootstrap/cache
+          composer install --no-dev --optimize-autoloader --prefer-dist
+          rm -f bootstrap/cache/*.php
+          tar --exclude=./storage -czf "$RUNNER_TEMP/gento-release.tar.gz" .
+
+      - name: Upload tested release
+        uses: actions/upload-artifact@v4
+        with:
+          name: gento-release
+          path: ${{ runner.temp }}/gento-release.tar.gz
+          retention-days: 7
+
+
   # ── Deploy ──────────────────────────────────────────────────────────
   deploy:
     name: Deploy to production
@@ -79,6 +101,12 @@ jobs:
       name: production
       url: https://generto.ru
     steps:
+      - name: Download tested release
+        uses: actions/download-artifact@v4
+        with:
+          name: gento-release
+          path: ${{ runner.temp }}
+
       - name: Deploy via SSH
         env:
           DEPLOY_SHA: ${{ github.sha }}
@@ -102,57 +130,54 @@ jobs:
             exit 1
           fi
 
-          timeout 30m ssh -T -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
-            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=30 \
-            -- "$VPS_USER@$VPS_HOST" sh -s -- "$DEPLOY_SHA" <<'REMOTE'
+          ssh_options=(-i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=30)
+          target="$VPS_USER@$VPS_HOST"
+          remote_dir=$(ssh "${ssh_options[@]}" -- "$target" 'mktemp -d /tmp/gento-release.XXXXXXXX')
+          [[ "$remote_dir" =~ ^/tmp/gento-release\.[[:alnum:]]{8}$ ]]
+          trap 'ssh "${ssh_options[@]}" -- "$target" "rm -f -- $remote_dir/release.tar.gz; rmdir -- $remote_dir" || true; rm -rf "$ssh_dir"' EXIT
+          scp "${ssh_options[@]}" -- "$RUNNER_TEMP/gento-release.tar.gz" "$target:$remote_dir/release.tar.gz"
+
+          timeout 30m ssh -T "${ssh_options[@]}" -- "$target" sh -s -- "$remote_dir/release.tar.gz" "$DEPLOY_SHA" <<'REMOTE'
           set -eu
-          DEPLOY_SHA=$1
-          CONTAINER_NAME="univer-gento-1"
-          APP_DIR="/var/www/html"
+          archive=$1
+          release_sha=$2
+          container=univer-gento-1
 
-          docker inspect --format='{{.State.Running}}' "$CONTAINER_NAME" | grep -qx true
-          docker exec -w "$APP_DIR" "$CONTAINER_NAME" sh -ec '
-            test -f artisan
-            php --ri intl >/dev/null
-            command -v composer npm tar >/dev/null
-          '
-          TEMP_DIR=$(mktemp -d)
-          trap 'rm -rf "$TEMP_DIR"' EXIT
-          git -C "$TEMP_DIR" init --quiet
-          git -C "$TEMP_DIR" fetch --depth 1 https://github.com/coungard/gento.git "$DEPLOY_SHA"
-          git -C "$TEMP_DIR" archive -o "$TEMP_DIR/release.tar" FETCH_HEAD
+          if [ "$(docker inspect --format='{{.State.Running}}' "$container")" != true ]; then
+            echo "Container $container is missing or stopped." >&2
+            exit 1
+          fi
 
-          docker exec -u www-data -w "$APP_DIR" "$CONTAINER_NAME" php artisan down --no-interaction
-          docker exec -i -w "$APP_DIR" "$CONTAINER_NAME" \
-            tar --exclude=.env --exclude=storage -xf - < "$TEMP_DIR/release.tar"
-          # Install production dependencies only
-          echo "Installing production dependencies ..."
-          docker exec "$CONTAINER_NAME" sh -c '
-            set -e
-            cd /var/www/html
-            php artisan config:clear --no-interaction
-            composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
-          '
+          app_dir=$(docker exec "$container" sh -ec '
+            case "$WEB_DOCUMENT_ROOT" in
+              /*/public) printf "%s\n" "${WEB_DOCUMENT_ROOT%/public}" ;;
+              *) echo "Unexpected WEB_DOCUMENT_ROOT" >&2; exit 1 ;;
+            esac
+          ')
+          app_user=$(docker exec "$container" sh -c 'printf "%s\n" "${APPLICATION_USER:-application}"')
+          echo "Deploying $release_sha to $container:$app_dir as $app_user"
+          run_app() {
+            docker exec -u "$app_user" -w "$app_dir" "$container" "$@"
+          }
 
-          # Build frontend assets
-          echo "Building frontend assets ..."
-          docker exec "$CONTAINER_NAME" sh -c '
-            set -e
-            cd /var/www/html
-            npm ci --ignore-scripts
-            npm run build
+          run_app sh -ec '
+            test -f artisan || { echo "artisan is missing in $PWD" >&2; exit 1; }
+            php --ri intl >/dev/null || { echo "PHP extension intl is missing" >&2; exit 1; }
+            test -w storage || { echo "storage is not writable by the application user" >&2; exit 1; }
           '
-
-          docker exec -w "$APP_DIR" "$CONTAINER_NAME" chown -R www-data:www-data bootstrap/cache
-          docker exec -u www-data -w "$APP_DIR" "$CONTAINER_NAME" sh -ec '
-            php artisan migrate --force --no-interaction
-            php artisan config:cache --no-interaction
-            php artisan route:cache --no-interaction
-            php artisan view:clear --no-interaction
-            php artisan up --no-interaction
-          '
-          docker restart "$CONTAINER_NAME"
+          tar -tzf "$archive" >/dev/null
+          run_app php artisan down --no-interaction
+          docker exec -i -u 0 -w "$app_dir" "$container" tar --no-same-owner -xzf - < "$archive"
+          docker exec -u 0 -w "$app_dir" "$container" chown -R "$app_user" bootstrap/cache
+          run_app php artisan config:clear --no-interaction
+          run_app php artisan migrate --force --no-interaction
+          run_app php artisan config:cache --no-interaction
+          run_app php artisan route:cache --no-interaction
+          run_app php artisan view:clear --no-interaction
+          run_app php artisan up --no-interaction
+          docker restart "$container"
           REMOTE
 
       - name: Health check
