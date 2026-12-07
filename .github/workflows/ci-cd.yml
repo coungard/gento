@@ -100,6 +100,9 @@ jobs:
   deploy:
     name: Deploy to production
     needs: checks
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/prod'
     environment:
@@ -115,6 +118,7 @@ jobs:
       - name: Deploy via SSH
         env:
           DEPLOY_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
@@ -141,13 +145,19 @@ jobs:
           target="$VPS_USER@$VPS_HOST"
           remote_dir=$(ssh "${ssh_options[@]}" -- "$target" 'mktemp -d /tmp/gento-release.XXXXXXXX')
           [[ "$remote_dir" =~ ^/tmp/gento-release\.[[:alnum:]]{8}$ ]]
-          trap 'ssh "${ssh_options[@]}" -- "$target" "rm -f -- $remote_dir/release.tar.gz; rmdir -- $remote_dir" || true; rm -rf "$ssh_dir"' EXIT
+          trap 'ssh "${ssh_options[@]}" -- "$target" "rm -f -- $remote_dir/release.tar.gz $remote_dir/started; rmdir -- $remote_dir" || true; rm -rf "$ssh_dir"' EXIT
+          previous_sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-cd.yml --branch prod \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // empty')
+          [[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]]
           scp "${ssh_options[@]}" -- "$RUNNER_TEMP/gento-release.tar.gz" "$target:$remote_dir/release.tar.gz"
 
-          timeout 30m ssh -T "${ssh_options[@]}" -- "$target" sh -s -- "$remote_dir/release.tar.gz" "$DEPLOY_SHA" <<'REMOTE'
+          deploy_release() {
+          timeout 30m ssh -T "${ssh_options[@]}" -- "$target" sh -es -- "$remote_dir/release.tar.gz" "$DEPLOY_SHA" "$previous_sha" "$1" <<'REMOTE'
           set -eu
           archive=$1
           release_sha=$2
+          previous_sha=$3
+          operation=$4
           container=univer-gento-1
 
           if [ "$(docker inspect --format='{{.State.Running}}' "$container")" != true ]; then
@@ -167,27 +177,59 @@ jobs:
             docker exec -u "$app_user" -w "$app_dir" "$container" "$@"
           }
 
-          run_app sh -ec '
-            test -f artisan || { echo "artisan is missing in $PWD" >&2; exit 1; }
-            php --ri intl >/dev/null || { echo "PHP extension intl is missing" >&2; exit 1; }
-            test -w storage || { echo "storage is not writable by the application user" >&2; exit 1; }
-          '
-          tar -tzf "$archive" >/dev/null
-          run_app php artisan down --no-interaction
+          umask 077
+          state="$HOME/.gento-deploy"
+          mkdir -p "$state"
+          started="${archive%/*}/started"
+          managed_paths="app artisan bootstrap composer.json composer.lock config database lang public resources routes vendor"
+          if [ "$operation" = commit ]; then
+            printf '%s\n' "$release_sha" > "$state/current.sha.tmp"
+            mv "$state/current.sha.tmp" "$state/current.sha"
+            exit
+          fi
+
+          if [ "$operation" = rollback ]; then
+            if [ ! -f "$started" ]; then
+              echo "No application files were changed."
+              exit
+            fi
+            tar -tzf "$state/previous.tar.gz" >/dev/null
+            echo "Restoring release $(cat "$state/previous.sha")"
+            run_app php artisan down --no-interaction || echo "Could not enable maintenance mode before restore." >&2
+            docker exec -u 0 -w "$app_dir" "$container" rm -rf -- $managed_paths
+            archive="$state/previous.tar.gz"
+          else
+            run_app sh -ec '
+              test -f artisan || { echo "artisan is missing in $PWD" >&2; exit 1; }
+              php --ri intl >/dev/null || { echo "PHP extension intl is missing" >&2; exit 1; }
+              test -w storage || { echo "storage is not writable by the application user" >&2; exit 1; }
+            '
+            tar -tzf "$archive" >/dev/null
+            docker exec -u 0 -w "$app_dir" "$container" tar -czf - $managed_paths > "$state/previous.tar.gz.tmp"
+            mv "$state/previous.tar.gz.tmp" "$state/previous.tar.gz"
+            if [ -f "$state/current.sha" ]; then
+              previous_sha=$(cat "$state/current.sha")
+            fi
+            printf '%s\n' "$previous_sha" > "$state/previous.sha"
+            run_app php artisan down --no-interaction
+            touch "$started"
+          fi
           docker exec -i -u 0 -w "$app_dir" "$container" tar --no-same-owner -xzf - < "$archive"
           docker exec -u 0 -w "$app_dir" "$container" chmod 755 .
           docker exec -u 0 -w "$app_dir" "$container" chown -R "$app_user" bootstrap/cache
           run_app php artisan config:clear --no-interaction
-          run_app php artisan migrate --force --no-interaction
+          if [ "$operation" = deploy ]; then
+            run_app php artisan migrate --force --no-interaction
+          fi
           run_app php artisan config:cache --no-interaction
           run_app php artisan route:cache --no-interaction
           run_app php artisan view:clear --no-interaction
           run_app php artisan up --no-interaction
           docker restart "$container"
           REMOTE
+          }
 
-      - name: Check storefront and built assets
-        run: |
+          check_storefront() {
           python3 - <<'PY'
           from html.parser import HTMLParser
           from time import sleep
@@ -235,6 +277,20 @@ jobs:
                           raise SystemExit(f"Unexpected response for {url}: {asset.status} {asset.headers['Content-Type']}")
                       print(f"HTTP {asset.status} {url}")
           PY
+          }
+
+          if deploy_release deploy && check_storefront; then
+            deploy_release commit
+            exit 0
+          fi
+
+          echo "::error::Release failed. Attempting to restore the previous application version."
+          if deploy_release rollback && check_storefront; then
+            echo "The storefront is healthy after rollback."
+          else
+            echo "::error::Rollback or the subsequent health check failed."
+          fi
+          exit 1
 
       - name: Notify on failure
         if: failure()
